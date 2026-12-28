@@ -14,6 +14,8 @@ import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { RESPONSES_NAMESPACES } from "../../translator/schema/blocks.js";
+import { liftReasoningAliases } from "../../translator/concerns/reasoning.js";
+import { PROVIDERS } from "../../config/providers.js";
 
 function openAICompletionToResponses(responseBody, customToolNames, toolNameMap) {
   const choice = responseBody?.choices?.[0];
@@ -266,6 +268,12 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
     ? translateNonStreamingResponse(responseBody, targetFormat, sourceFormat, customToolNames, toolNameMap)
     : responseBody;
   const isClaudeMessageResponse = sourceFormat === FORMATS.CLAUDE && translatedResponse?.type === "message";
+  // Alias lanes (OpenCode Free MiMo, SenseNova, self-hosted vLLM/SGLang nodes such
+  // as `openai-compatible-*`) return reasoning under `reasoning` /
+  // `reasoning_details[]` instead of reasoning_content. Lift it so OpenAI-shaped
+  // clients see the text; other providers' bodies stay byte-for-byte untouched.
+  const isCompatNode = String(provider || "").startsWith("openai-compatible-");
+  const liftReasoningAliasesResponse = !!PROVIDERS[provider]?.quirks?.reasoningAliasFields || isCompatNode;
   // Responses-format translation produces a `object:"response"` body with no
   // `choices`; skip the Chat-Completions-specific post-processing below for it.
   const isResponsesResponse = sourceFormat === FORMATS.OPENAI_RESPONSES && translatedResponse?.object === "response";
@@ -298,14 +306,30 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
-  // Strip reasoning_content only when content is non-empty.
-  // When content is empty (e.g. thinking models that used all tokens for reasoning),
-  // reasoning_content is the only useful output and must be preserved.
-  if (!isClaudeMessageResponse && !isResponsesResponse && translatedResponse?.choices) {
+  // Some clients (e.g. Firecrawl's AI SDK) choke on the non-standard
+  // reasoning_content field, so drop it when there is visible content. When
+  // content is empty (all tokens spent on thinking), reasoning_content is the
+  // only useful output and must be preserved. Alias lanes (custom nodes, OpenCode
+  // Free MiMo, SenseNova) request the canonical field via liftReasoningAliases
+  // below, so the strip is skipped for them.
+  if (!isClaudeMessageResponse && !isResponsesResponse && translatedResponse?.choices && !liftReasoningAliasesResponse) {
     for (const choice of translatedResponse.choices) {
       if (choice?.message?.reasoning_content && choice.message.content) {
         delete choice.message.reasoning_content;
       }
+    }
+  }
+
+  // Lift vendor reasoning aliases (`reasoning` / `reasoning_details[]`) on the
+  // non-streaming response for custom nodes and alias lanes, matching the
+  // passthrough stream. Self-hosted vLLM returns `message.reasoning`; without
+  // this, OpenAI-shaped clients see no thinking at all. The aliases stay intact
+  // so clients that read them keep working.
+  if (!isClaudeMessageResponse && !isResponsesResponse && translatedResponse?.choices && liftReasoningAliasesResponse) {
+    for (const choice of translatedResponse.choices) {
+      if (!choice?.message || typeof choice.message !== "object") continue;
+      const lifted = liftReasoningAliases(choice.message);
+      if (lifted !== choice.message) choice.message = lifted;
     }
   }
 
