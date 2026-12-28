@@ -332,11 +332,16 @@ async function readForcedSSE({ providerResponse, sourceFormat, targetFormat, pro
     // a 90%-cached request from a cheap one without this.
     if (usage && Object.keys(usage).length > 0) parsed.usage = usage;
 
-    // Strip reasoning_content only when content is non-empty.
+    // Strip reasoning_content only when content is non-empty, and never on alias
+    // lanes (OpenCode Free MiMo, SenseNova, self-hosted compat nodes) whose
+    // upstream only sends `reasoning` — parseSSEToOpenAIResponse lifts it into
+    // reasoning_content for the client to display.
     // When content is empty (e.g. thinking models that used all tokens for reasoning),
     // reasoning_content is the only useful output and must be preserved.
     // Previously this was unconditional, which broke Qwen3.5, Claude extended thinking, etc.
-    if (parsed?.choices) {
+    const isCompatNode = String(provider || "").startsWith("openai-compatible-");
+    const aliasLane = !!PROVIDERS[provider]?.quirks?.reasoningAliasFields || isCompatNode;
+    if (parsed?.choices && !aliasLane) {
       for (const choice of parsed.choices) {
         if (choice?.message?.reasoning_content && choice.message.content) {
           delete choice.message.reasoning_content;
